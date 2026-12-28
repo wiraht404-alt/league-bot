@@ -2,5 +2,8 @@
   "name": "league-bot",
   "main": "worker.js",
   "compatibility_date": "2026-01-01",
-  "ai": { "binding": "AI" }
+  "ai": { "binding": "AI" },
+  "durable_objects": { "bindings": [{ "name": "BOT", "class_name": "League" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["League"] }],
+  "triggers": { "crons": ["* * * * *"] }
 }
