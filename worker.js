@@ -1,15 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
 
 const TEAMS = "آلمان,اسپانیا,برزیل,آرژانتین,فرانسه,انگلیس,پرتغال,هلند,بلژیک,کرواسی,مراکش,ایران,ژاپن,اروگوئه,مکزیک,آمریکا".split(",");
-const BACK = "🔙 منو", GUIDE = "❓ راهنما";
+const BACK = "🔙 منو", GUIDE = "❓ راهنما", FAN = "👤 فقط رأی می‌دهم";
 const MENU = {
   owner: ["➕ ساخت دسته", "📋 دسته‌ها"],
-  admin: ["📅 ثبت بازی", "🏁 ثبت نتیجه", "🧾 رسیدها", "📣 بیانیه‌ها", "👥 اعضا", "🗑 حذف تیم", "💳 قیمت و کارت", "📊 جدول"],
-  user: ["📊 تیم من", "🗳 رأی", "⚽ خرید گل", "📣 ارسال بیانیه", "📊 جدول"]
+  admin: ["📅 ثبت بازی", "🏁 ثبت نتیجه", "🧾 رسیدها", "📣 بیانیه‌ها", "🗳 رأی", "👥 اعضا", "🗑 حذف تیم", "💳 قیمت و کارت", "📊 جدول"],
+  user: ["📊 تیم من", "🗳 رأی", "⚽ خرید گل", "📣 ارسال بیانیه", "📊 جدول"],
+  fan: ["🗳 رأی", "📊 جدول"]
 };
 const HELP = {
   owner: "ربات را ادمین کانال کنید و در کانال /id بفرستید. مدیر هم در چت خصوصی /id بفرستد. سپس «ساخت دسته» را بزنید.",
   admin: "اول قیمت و کارت را ثبت کنید. بازی را حداقل ۱۲ ساعت قبل ثبت کنید؛ رأی‌گیری ۲۴ ساعت آخر پیش از زمان بازی باز است. «ثبت نتیجه» برای نتایج قبلی لیگ است.",
+  fan: "با دکمه‌ی «رأی» به هر بازی یک رأی بدهید.",
   user: "هر ۵ رأی = ۱ گل. برای هر بازی یک رأی دارید. گل خریداری‌شده پس از تأیید رسید اضافه می‌شود."
 };
 const digits = s => s.replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d));
@@ -69,7 +71,7 @@ export class League extends DurableObject {
   table(code) {
     const t = {};
     const row = n => (t[n] ||= { n, p: 0, f: 0, a: 0 });
-    this.q("SELECT team FROM members WHERE code=?", code).forEach(m => row(m.team));
+    this.q("SELECT team FROM members WHERE code=? AND team IS NOT NULL", code).forEach(m => row(m.team));
     for (const m of this.q("SELECT * FROM matches WHERE code=? AND stage=2", code)) {
       const x = row(m.t1), y = row(m.t2);
       x.f += m.g1; x.a += m.g2; y.f += m.g2; y.a += m.g1;
@@ -85,7 +87,7 @@ export class League extends DurableObject {
   }
 
   steps(cmd, a, code) {
-    const teams = () => this.q("SELECT team v FROM members WHERE code=?", code ?? null).map(x => x.v);
+    const teams = () => this.q("SELECT team v FROM members WHERE code=? AND team IS NOT NULL", code ?? null).map(x => x.v);
     const goals = ["0", "1", "2", "3", "4", "5"];
     return ({
       "➕ ساخت دسته": [["اسم کانال:"], ["شناسه‌ی مدیر:"], ["شناسه‌ی کانال:"]],
@@ -107,9 +109,18 @@ export class League extends DurableObject {
     this.q("INSERT INTO seen VALUES(?)", key);
 
     const owner = chat === this.env.OWNER_ID;
+    // تست نظرسنجی روبیکا (فقط مالک)
+    if (owner && raw.startsWith("/poll")) {
+      const id = raw.split(/\s+/)[1];
+      const r = await fetch(`https://botapi.rubika.ir/v3/${this.env.TOKEN}/${id ? "getPollStatus" : "sendPoll"}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(id ? { poll_id: id } : { chat_id: chat, question: "تست: کدام تیم؟", options: ["ایران", "برزیل"] })
+      });
+      return this.send(chat, await r.text());
+    }
     const boss = this.one("SELECT * FROM groups WHERE admin=?", chat);
     const me = this.one("SELECT * FROM members WHERE user=?", chat);
-    const role = owner ? "owner" : boss ? "admin" : me ? "user" : null;
+    const role = owner ? "owner" : boss ? "admin" : me ? (me.team ? "user" : "fan") : null;
     const menu = role && [...MENU[role], GUIDE];
     const say = (text, buttons) => this.send(chat, text, buttons || menu || undefined);
     const code = boss?.code || me?.code;
@@ -121,6 +132,10 @@ export class League extends DurableObject {
 
     if (!role) {
       if (st?.join) {
+        if (raw === FAN) {
+          this.q("INSERT INTO members VALUES(?,?,NULL)", chat, st.join);
+          return say("✅ ثبت شد. موقع بازی «رأی» را بزنید.", [...MENU.fan, GUIDE]);
+        }
         if (!TEAMS.includes(raw)) { keep(st); return say("از دکمه‌ها انتخاب کنید"); }
         try { this.q("INSERT INTO members VALUES(?,?,?)", chat, st.join, raw); }
         catch { return say("این تیم گرفته شده. کد را دوباره بفرستید."); }
@@ -128,9 +143,9 @@ export class League extends DurableObject {
       }
       const found = this.one("SELECT * FROM groups WHERE code=?", digits(raw));
       if (!found) return say("کد دسته‌ی خود را وارد کنید");
-      const taken = this.q("SELECT team FROM members WHERE code=?", found.code).map(x => x.team);
+      const taken = this.q("SELECT team FROM members WHERE code=? AND team IS NOT NULL", found.code).map(x => x.team);
       keep({ join: found.code });
-      return say(`کانال: ${found.name}\nتیم خود را انتخاب کنید:`, TEAMS.filter(t => !taken.includes(t)));
+      return say(`کانال: ${found.name}\nتیم خود را انتخاب کنید:`, [FAN, ...TEAMS.filter(t => !taken.includes(t))]);
     }
 
     if (raw === "/start" || raw === BACK) return say("منوی اصلی");
@@ -160,7 +175,7 @@ export class League extends DurableObject {
     else if (st?.cmd) st.a.push(m.file ? "file" : raw);
     if (!st?.cmd) {
       const vote = raw.match(/^رأی به (.+)$/);
-      const match = me && vote && this.openMatch(code, null);
+      const match = code && vote && this.openMatch(code, null);
       if (match && [match.t1, match.t2].includes(vote[1])) {
         this.q("INSERT OR IGNORE INTO votes VALUES(?,?,?)", match.id, chat, vote[1]);
         return say("🗳 رأی شما ثبت شده است (هر بازی یک رأی)");
@@ -210,7 +225,7 @@ export class League extends DurableObject {
         this.q("UPDATE groups SET price=?,card=? WHERE code=?", +digits(a[0]), a[1], code);
         return say("✅ ثبت شد");
       case "👥 اعضا":
-        return say(this.q("SELECT team FROM members WHERE code=?", code).map(x => x.team).join("\n") || "عضوی نیست");
+        return say(this.q("SELECT team FROM members WHERE code=? AND team IS NOT NULL", code).map(x => x.team).join("\n") || "عضوی نیست");
       case "📊 جدول":
         return say(this.table(code));
       case "📊 تیم من": {
