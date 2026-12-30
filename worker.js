@@ -1,21 +1,27 @@
+import { DurableObject } from "cloudflare:workers";
+
 const TEAMS = "آلمان,اسپانیا,برزیل,آرژانتین,فرانسه,انگلیس,پرتغال,هلند,بلژیک,کرواسی,مراکش,ایران,ژاپن,اروگوئه,مکزیک,آمریکا".split(",");
 const BACK = "🔙 منو", GUIDE = "❓ راهنما", FAN = "👤 فقط رأی می‌دهم";
 const MENU = {
   owner: ["➕ ساخت دسته", "📋 دسته‌ها"],
-  admin: ["📅 ثبت بازی", "🏁 ثبت نتیجه", "🧾 رسیدها", "📣 بیانیه‌ها", "🗳 رأی", "👥 اعضا", "🗑 حذف تیم", "💳 قیمت و کارت", "📊 جدول"],
+  admin: ["📅 ثبت بازی", "🏁 ثبت نتیجه", "🧾 رسیدها", "📣 بیانیه‌ها", "🗳 رأی", "👥 اعضا", "🗑 حذف تیم", "💳 شماره کارت", "📊 جدول"],
   user: ["📊 تیم من", "🗳 رأی", "⚽ خرید گل", "📣 ارسال بیانیه", "📊 جدول"],
   fan: ["🗳 رأی", "📊 جدول"]
 };
 const HELP = {
   owner: "ربات را ادمین کانال کنید و در کانال /id بفرستید. مدیر هم در چت خصوصی /id بفرستد. سپس «ساخت دسته» را بزنید.",
-  admin: "اول قیمت و کارت را ثبت کنید. بازی را حداقل ۱۲ ساعت قبل ثبت کنید؛ رأی‌گیری ۲۴ ساعت آخر پیش از زمان بازی باز است. «ثبت نتیجه» برای نتایج قبلی لیگ است.",
+  admin: "اول شماره کارت را ثبت کنید. بازی را حداقل ۱۲ ساعت قبل ثبت کنید؛ رأی‌گیری ۲۴ ساعت آخر پیش از زمان بازی باز است. «ثبت نتیجه» برای نتایج قبلی لیگ است.",
   fan: "با دکمه‌ی «رأی» به هر بازی یک رأی بدهید.",
   user: "هر ۵ رأی = ۱ گل. برای هر بازی یک رأی دارید. گل خریداری‌شده پس از تأیید رسید اضافه می‌شود."
 };
 const digits = s => s.replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d));
-export const when = t => new Date(t).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" });
+const when = t => new Date(t).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" });
 
-export const handlers = {
+// بسته‌های گل: تعداد → قیمت (تومان)
+const PACKS = { 40: 13000, 60: 18000, 80: 24000, 100: 30000 };
+const label = n => `${n} گل - ${PACKS[n] / 1000} هزار تومان`;
+
+const handlers = {
   async handle(chat, m) {
     const raw = (m.aux_data?.button_id || m.text || "").trim();
     if (raw === "/id") return this.send(chat, "شناسه: " + chat);
@@ -25,6 +31,8 @@ export const handlers = {
     this.q("INSERT INTO seen VALUES(?)", key);
 
     const owner = chat === this.env.OWNER_ID;
+    // فوروارد پیام کانال توسط مالک = گرفتن شناسه‌ی کانال
+    if (owner && m.forwarded_from) return this.send(chat, "شناسه: " + (m.forwarded_from.from_chat_id || "پیدا نشد"));
     // تست نظرسنجی روبیکا (فقط مالک)
     if (owner && raw.startsWith("/poll")) {
       const id = raw.split(/\s+/)[1];
@@ -102,12 +110,15 @@ export const handlers = {
     }
 
     const { cmd, a } = st;
-    if (cmd === "⚽ خرید گل" && !(g.price && this.openMatch(code, me.team))) return say("الان بازی باز ندارید یا مدیر قیمت را ثبت نکرده.");
-    if (cmd === "⚽ خرید گل" && a.length && !["1", "2", "3"].includes(a[0])) return say("تعداد را از دکمه‌ها انتخاب کنید");
+    if (cmd === "⚽ خرید گل" && !(g.card && this.openMatch(code, me.team))) return say("الان بازی باز ندارید یا مدیر شماره کارت را ثبت نکرده.");
+    if (cmd === "⚽ خرید گل" && a.length && !PACKS[parseInt(a[0])]) return say("بسته را از دکمه‌ها انتخاب کنید");
+    if (cmd === "💳 شماره کارت" && !a.length) a.push("0"); // قیمت‌ها ثابت‌اند؛ فقط کارت پرسیده می‌شود
     const step = this.steps(cmd, a, code)[a.length];
     if (step) {
       let [text, options = []] = step;
-      if (cmd === "⚽ خرید گل" && a.length === 1) text = `مبلغ: ${a[0] * g.price} تومان\nکارت: ${g.card}\n${text}`;
+      if (cmd === "📅 ثبت بازی" && a.length < 2) options = TEAMS.filter(t => t !== a[0]); // حتی تیم بدون صاحب
+      if (cmd === "⚽ خرید گل" && !a.length) { text = "کدام بسته؟"; options = Object.keys(PACKS).map(label); }
+      if (cmd === "⚽ خرید گل" && a.length === 1) text = `مبلغ: ${PACKS[parseInt(a[0])]} تومان\nکارت: ${g.card}\n${text}`;
       keep(st);
       return say(text, [...options, BACK]);
     }
@@ -139,9 +150,8 @@ export const handlers = {
       case "🗑 حذف تیم":
         this.q("DELETE FROM members WHERE code=? AND team=?", code, a[0]);
         return say("✅ حذف شد");
-      case "💳 قیمت و کارت":
-        if (!(+digits(a[0]) > 0)) return say("قیمت باید عدد باشد");
-        this.q("UPDATE groups SET price=?,card=? WHERE code=?", +digits(a[0]), a[1], code);
+      case "💳 شماره کارت":
+        this.q("UPDATE groups SET card=? WHERE code=?", a[1], code);
         return say("✅ ثبت شد");
       case "👥 اعضا":
         return say(this.q("SELECT team FROM members WHERE code=? AND team IS NOT NULL", code).map(x => x.team).join("\n") || "عضوی نیست");
@@ -158,12 +168,12 @@ export const handlers = {
       case "⚽ خرید گل": {
         if (a[1] !== "file") { keep({ cmd, a: [a[0]] }); return say("عکس رسید را بفرستید", [BACK]); }
         const x = this.openMatch(code, me.team);
-        const { id } = this.one("INSERT INTO orders(code,user,match,team,goals,msg,status) VALUES(?,?,?,?,?,?,'wait') RETURNING id", code, chat, x.id, me.team, +a[0], String(m.message_id));
+        const { id } = this.one("INSERT INTO orders(code,user,match,team,goals,msg,status) VALUES(?,?,?,?,?,?,'wait') RETURNING id", code, chat, x.id, me.team, parseInt(a[0]), String(m.message_id));
         await this.api("forwardMessage", { from_chat_id: chat, message_id: String(m.message_id), to_chat_id: g.admin });
-        await this.send(g.admin, `🧾 رسید ${id}: ${me.team}، ${a[0]} گل، ${a[0] * g.price} تومان`, [`✅ رسید ${id}`, `❌ رسید ${id}`, BACK]);
+        await this.send(g.admin, `🧾 رسید ${id}: ${me.team}، ${parseInt(a[0])} گل، ${PACKS[parseInt(a[0])]} تومان`, [`✅ رسید ${id}`, `❌ رسید ${id}`, BACK]);
         return say("رسید برای مدیر ارسال شد");
       }
-      case "🧾 رسیدها": {
+            case "🧾 رسیدها": {
         const list = this.q("SELECT * FROM orders WHERE code=? AND status='wait' LIMIT 5", code);
         return say(list.map(o => `رسید ${o.id}: ${o.team}، ${o.goals} گل`).join("\n") || "رسیدی نیست",
           list.length ? [...list.flatMap(o => [`✅ رسید ${o.id}`, `❌ رسید ${o.id}`]), BACK] : undefined);
@@ -196,8 +206,6 @@ export const handlers = {
     }
   }
 };
-import { DurableObject } from "cloudflare:workers";
-import { handlers, when } from "./bot.js";
 
 export class League extends DurableObject {
   constructor(ctx, env) {
@@ -300,7 +308,7 @@ export class League extends DurableObject {
       "📅 ثبت بازی": [["تیم اول:", teams()], ["تیم دوم:", teams().filter(t => t !== a[0])], ["چند ساعت دیگر؟ (حداقل ۱۲)", ["12", "24", "48"]]],
       "🏁 ثبت نتیجه": [["تیم اول:", teams()], ["گل تیم اول:", goals], ["تیم دوم:", teams().filter(t => t !== a[0])], ["گل تیم دوم:", goals]],
       "🗑 حذف تیم": [["کدام تیم؟", teams()]],
-      "💳 قیمت و کارت": [["قیمت هر گل (تومان):"], ["شماره کارت و نام صاحب کارت:"]],
+      "💳 شماره کارت": [["قیمت هر گل (تومان):"], ["شماره کارت و نام صاحب کارت:"]],
       "⚽ خرید گل": [["چند گل؟", ["1", "2", "3"]], ["مبلغ را واریز کنید و عکس رسید را بفرستید."]],
       "📣 ارسال بیانیه": [["متن بیانیه:"]]
     })[cmd] || [];
